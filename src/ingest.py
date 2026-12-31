@@ -42,6 +42,7 @@ def ingest_pdf(file_path):
                 id=point_id,
                 vector=vector.tolist(),
                 payload={
+                    "chunk_id": point_id,
                     "text": chunk,
                     "source": source,
                     "page": page_number,
