@@ -29,4 +29,7 @@ CHUNK_SIZE = 1200
 
 CHUNK_OVERLAP = 200
 
-TOP_K = 5
+TOP_K = 10
+
+# Pause between extraction calls, to stay inside the API rate limit
+GRAPH_DELAY_SECONDS = float(os.getenv("GRAPH_DELAY_SECONDS", "4"))

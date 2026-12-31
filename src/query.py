@@ -1,4 +1,4 @@
-# import ollama
+import logging
 
 from google import genai
 from google.genai import types
@@ -9,41 +9,58 @@ from .config import (GEMINI_MODEL, GEMINI_API_KEY)
 from .embeddings import generate_query_embedding
 from .vector_store import search_chunks
 
+logger = logging.getLogger(__name__)
+RRF_K = 60
+
 
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY is not set. Please set it in the environment variables.")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+def reciprocal_rank_fusion(*rankings):
+    """Merge ranked id lists. A chunk ranked high in both lists wins."""
+    scores = {}
+    for ranking in rankings:
+        for rank, item in enumerate(ranking, start=1):
+            scores[item] = scores.get(item, 0) + 1 / (RRF_K + rank)
+    return sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+
+
 def retrieve_context(question):
+    """Hybrid retrieval. Returns (chunks, graph_facts)."""
+    hits = search_chunks(generate_query_embedding(question), limit=TOP_K * 2)
+    chunks = {str(hit.id): hit.payload for hit in hits}
+    vector_ids = list(chunks)
 
-    query_vector = generate_query_embedding(question)
+    facts, graph_ids = [], []
+    try:
+        from .graph_retriever import graph_search
+        from .graph_store import get_chunks
 
-    results = search_chunks(
-        query_vector,
-        limit=TOP_K
-    )
+        facts, graph_ids = graph_search(question)
+        for row in get_chunks([i for i in graph_ids if i not in chunks]):
+            chunks[row["chunk_id"]] = row
+    except Exception as error:
+        logger.warning("Graph search unavailable, using vectors only: %s", error)
+        facts, graph_ids = [], []
 
-    retrieved_chunks = []
+    selected = []
+    for chunk_id, score in reciprocal_rank_fusion(vector_ids, graph_ids):
+        if chunk_id not in chunks:
+            continue
+        found_by = [name for name, ids in
+                    (("vector", vector_ids), ("graph", graph_ids))
+                    if chunk_id in ids]
+        selected.append({**chunks[chunk_id], "chunk_id": chunk_id,
+                         "score": score, "found_by": found_by})
+        if len(selected) == TOP_K:
+            break
 
-    for result in results:
-
-        payload = result.payload
-
-        retrieved_chunks.append({
-            "text": payload["text"],
-            "source": payload["source"],
-            "page": payload["page"],
-            "score": result.score,
-            "chunk_index": payload["chunk_index"]
-        })
-
-    return retrieved_chunks
-
-
+    return selected, facts
 
 
-def generate_answer(question, context):
+def generate_answer(question, context, facts):
 
     context_text = ""
 
@@ -54,6 +71,22 @@ def generate_answer(question, context):
             f"Page {chunk['page']}]\n"
             f"{chunk['text']}\n"
         )
+
+    # Cite each graph fact by the page it came from
+    pages = {}
+    if facts:
+        from .graph_store import get_chunks
+        pages = {c["chunk_id"]: c for c in
+                 get_chunks([f["chunk_id"] for f in facts])}
+
+    fact_lines = []
+    for fact in facts:
+        page = pages.get(fact["chunk_id"])
+        where = f" [{page['source']}, Page {page['page']}]" if page else ""
+        fact_lines.append(
+            f"- {fact['source']} {fact['relation']} {fact['target']}{where}")
+    if fact_lines:
+        context_text += "\nKNOWLEDGE GRAPH FACTS:\n" + "\n".join(fact_lines)
 
     system_prompt = """
     You are a KTU academic assistant.
@@ -95,33 +128,24 @@ def generate_answer(question, context):
 
 def ask_question(question):
 
-    context = retrieve_context(question)
+    context, facts = retrieve_context(question)
 
     if not context:
-        return {
-            "answer": "No relevant information found.",
-            "sources": []
-        }
+        return {"answer": "No relevant information found.", "sources": []}
 
-    answer = generate_answer(
-        question,
-        context
-    )
+    answer = generate_answer(question, context, facts)
 
     sources = [
         {
             "document": chunk["source"],
             "page": chunk["page"],
             "score": round(chunk["score"], 4),
-            "chunk_index": chunk["chunk_index"]
+            "found_by": chunk["found_by"],
         }
         for chunk in context
     ]
 
-    return {
-        "answer": answer,
-        "sources": sources
-    }
+    return {"answer": answer, "sources": sources}
 
 
 if __name__ == "__main__":

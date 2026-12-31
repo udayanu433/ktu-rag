@@ -244,3 +244,96 @@ def get_prerequisites(course_code):
 
     with driver.session(database=NEO4J_DATABASE) as session:
         return [record.data() for record in session.run(query, key=key)]
+
+# --------------------------------------------------
+# 9. Helpers for ingest and hybrid retrieval
+# --------------------------------------------------
+
+def _read(query, **params):
+    with driver.session(database=NEO4J_DATABASE) as session:
+        return [record.data() for record in session.run(query, **params)]
+
+
+def chunk_is_built(chunk_id, text):
+    """True if this exact chunk was already extracted and stored."""
+    return bool(_read(
+        "MATCH (c:Chunk {id: $id}) WHERE c.text = $text RETURN c.id AS id",
+        id=chunk_id, text=text
+    ))
+
+
+def list_entities():
+    return _read(
+        """
+        MATCH (e:Entity)
+        RETURN e.key AS key, e.name AS name, e.type AS type, e.code AS code,
+               e.title AS title, e.number AS number,
+               e.course_code AS course_code, e.credits AS credits
+        """
+    )
+
+
+def get_module_keys(course_keys):
+    rows = _read(
+        """
+        MATCH (c:Entity)-[:RELATED_TO {relation: 'HAS_MODULE'}]->(m:Entity)
+        WHERE c.key IN $keys
+        RETURN DISTINCT m.key AS key
+        """,
+        keys=course_keys
+    )
+    return [row["key"] for row in rows]
+
+
+def get_facts(keys):
+    """Relationships touching these entities, plus prerequisite chains."""
+    fields = """
+        RETURN s.key AS source_key, s.name AS source,
+               r.relation AS relation,
+               t.key AS target_key, t.name AS target,
+               r.evidence_chunk_id AS chunk_id
+    """
+    direct = _read(
+        """
+        MATCH (s:Entity)-[r:RELATED_TO]->(t:Entity)
+        WHERE s.key IN $keys OR t.key IN $keys
+        """ + fields,
+        keys=keys
+    )
+    chain = _read(
+        """
+        MATCH path = (start:Entity)
+              -[:RELATED_TO*1..6 {relation: 'HAS_PREREQUISITE'}]->(:Entity)
+        WHERE start.key IN $keys
+        UNWIND relationships(path) AS r
+        WITH DISTINCT r, startNode(r) AS s, endNode(r) AS t
+        """ + fields,
+        keys=keys
+    )
+    return chain + direct
+
+
+def get_mention_chunk_ids(keys, limit=20):
+    rows = _read(
+        """
+        MATCH (e:Entity)-[:MENTIONED_IN]->(c:Chunk)
+        WHERE e.key IN $keys
+        RETURN c.id AS id, count(DISTINCT e) AS hits
+        ORDER BY hits DESC, id
+        LIMIT $limit
+        """,
+        keys=keys, limit=limit
+    )
+    return [row["id"] for row in rows]
+
+
+def get_chunks(chunk_ids):
+    return _read(
+        """
+        MATCH (c:Chunk)
+        WHERE c.id IN $ids
+        RETURN c.id AS chunk_id, c.text AS text,
+               c.source AS source, c.page AS page
+        """,
+        ids=chunk_ids
+    )
