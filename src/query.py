@@ -1,11 +1,19 @@
-import ollama
+# import ollama
+
+from google import genai
+from google.genai import types
 
 from .config import TOP_K
-from .config import LLM_MODEL
+from .config import (GEMINI_MODEL, GEMINI_API_KEY)
 
 from .embeddings import generate_query_embedding
 from .vector_store import search_chunks
 
+
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY is not set. Please set it in the environment variables.")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 def retrieve_context(question):
 
@@ -26,7 +34,8 @@ def retrieve_context(question):
             "text": payload["text"],
             "source": payload["source"],
             "page": payload["page"],
-            "score": result.score
+            "score": result.score,
+            "chunk_index": payload["chunk_index"]
         })
 
     return retrieved_chunks
@@ -52,11 +61,14 @@ def generate_answer(question, context):
     Answer questions using ONLY the provided context.
 
     Rules:
+    0. use natural language and be concise. dont need to say "based on the context provided" in the answer.
     1. Do not invent academic information.
     2. If the answer is not present in the context,
-       explicitly say that you could not find it.
+       explicitly say that you could not find it. by saying "Sorry, I could not find the answer."
     3. Keep answers clear and structured.
     4. Refer to the provided source information.
+    5. If the question is not related to academics, politely decline to answer.
+    6. If someone asked what are you supposed to do say you are a KTU academic assistant and your purpose is to answer academic questions.
     """
 
     user_prompt = f"""
@@ -69,24 +81,15 @@ def generate_answer(question, context):
     Answer using the context above.
     """
 
-    response = ollama.chat(
-        model=LLM_MODEL,
-        messages=[
-            {
-                "role": "system",
-                "content": system_prompt
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
-        ],
-        options={
-            "temperature": 0.1
-        }
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=user_prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.1,
+        )
     )
-
-    return response.message.content
+    return response.text
 
 
 def ask_question(question):
@@ -108,7 +111,9 @@ def ask_question(question):
         {
             "document": chunk["source"],
             "page": chunk["page"],
-            "score": round(chunk["score"], 4)
+            "score": round(chunk["score"], 4),
+            "text": chunk["text"],
+            "chunk_index": chunk["chunk_index"]
         }
         for chunk in context
     ]

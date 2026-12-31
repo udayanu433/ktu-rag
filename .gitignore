@@ -4,3 +4,5 @@ __pycache__/
 qdrant_storage/
 data/documents/
 *.pyc
+.env
+src/__pycache__/*
